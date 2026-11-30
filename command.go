@@ -48,3 +48,10 @@ type ResultCommand[R any] interface {
 	Command
 	resultType() R
 }
+
+// Validatable is an optional interface a command can implement to check its
+// fields before dispatch. The Validate middleware checks it before invoking
+// the next handler.
+type Validatable interface {
+	Validate() error
+}
