@@ -38,6 +38,20 @@ type IdempotencyStore interface {
 	Release(ctx context.Context, key string) error
 }
 
+// ClaimHandle represents an owned in-flight claim returned by stores that
+// enforce compare-and-set ownership on Save and Release.
+type ClaimHandle interface {
+	Save(ctx context.Context, result IdempotencyResult) error
+	Release(ctx context.Context) error
+}
+
+// OwnedIdempotencyStore is an optional extension of IdempotencyStore whose
+// claims carry an ownership token so a slow worker whose in-flight TTL expired
+// cannot overwrite or delete a newer worker's entry.
+type OwnedIdempotencyStore interface {
+	ClaimOwned(ctx context.Context, key string) (handle ClaimHandle, prior *IdempotencyResult, err error)
+}
+
 // Hasher computes a stable hash of a command's payload. When set on
 // IdempotencyConfig, the hash is compared on cache hits to defend against
 // an idempotency key being reused with a mutated payload.
@@ -157,7 +171,16 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				hash = h
 			}
 
-			prior, err := cfg.Store.Claim(ctx, key)
+			var (
+				handle ClaimHandle
+				prior  *IdempotencyResult
+				err    error
+			)
+			if owned, ok := cfg.Store.(OwnedIdempotencyStore); ok {
+				handle, prior, err = owned.ClaimOwned(ctx, key)
+			} else {
+				prior, err = cfg.Store.Claim(ctx, key)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -172,6 +195,19 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				return result, prior.Err
 			}
 
+			release := func(c context.Context) error {
+				if handle != nil {
+					return handle.Release(c)
+				}
+				return cfg.Store.Release(c, key)
+			}
+			save := func(c context.Context, r IdempotencyResult) error {
+				if handle != nil {
+					return handle.Save(c, r)
+				}
+				return cfg.Store.Save(c, key, r)
+			}
+
 			// We now own the claim. If next() panics before we record an
 			// outcome, the deferred Release prevents the claim from being
 			// orphaned until TTL. Once next() returns we own the cleanup
@@ -181,7 +217,7 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				if !claimed {
 					return
 				}
-				if relErr := cfg.Store.Release(context.WithoutCancel(ctx), key); relErr != nil {
+				if relErr := release(context.WithoutCancel(ctx)); relErr != nil {
 					cfg.Logger.Warn(ctx, "spark/middleware: failed to release orphan idempotency claim",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
@@ -198,7 +234,7 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 			writeCtx := context.WithoutCancel(ctx)
 
 			if err != nil && cfg.CacheSuccessOnly {
-				if relErr := cfg.Store.Release(writeCtx, key); relErr != nil {
+				if relErr := release(writeCtx); relErr != nil {
 					cfg.Logger.Warn(ctx, "spark/middleware: failed to release idempotency claim",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
@@ -209,13 +245,13 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 			if wrapErr != nil {
 				cfg.Logger.Warn(ctx, "spark/middleware: failed to encode result for caching",
 					"key", key, "command", cmd.Type(), "error", wrapErr.Error())
-				if relErr := cfg.Store.Release(writeCtx, key); relErr != nil {
+				if relErr := release(writeCtx); relErr != nil {
 					cfg.Logger.Warn(ctx, "spark/middleware: failed to release idempotency claim after encode failure",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
 				return result, err
 			}
-			if saveErr := cfg.Store.Save(writeCtx, key, IdempotencyResult{Result: stored, Err: err, Hash: hash}); saveErr != nil {
+			if saveErr := save(writeCtx, IdempotencyResult{Result: stored, Err: err, Hash: hash}); saveErr != nil {
 				cfg.Logger.Warn(ctx, "spark/middleware: failed to save idempotency result",
 					"key", key, "command", cmd.Type(), "error", saveErr.Error())
 			}

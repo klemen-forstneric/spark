@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -45,6 +46,27 @@ const (
 	statusInflight = "inflight"
 	statusDone     = "done"
 )
+
+// casSaveScript writes the completed entry only if the key still holds this
+// claim's exact inflight JSON marker, preventing a slow worker whose inflight
+// TTL expired from overwriting a newer worker's entry.
+var casSaveScript = goredis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+	redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3])
+	return 1
+end
+return 0
+`)
+
+// casReleaseScript deletes the key only if it still holds this claim's exact
+// inflight JSON marker, preventing a timed-out worker from deleting a retry's
+// in-flight or completed entry.
+var casReleaseScript = goredis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+	return redis.call("del", KEYS[1])
+end
+return 0
+`)
 
 // Config tunes a Store's behaviour. All fields are optional; the zero
 // value is valid and uses the defaults documented below.
@@ -128,10 +150,17 @@ type entry struct {
 // the response was lost, the retry's GET will return the marker we just
 // wrote; we recognise our own nonce and treat the claim as acquired.
 func (s *Store) Claim(ctx context.Context, key string) (*middleware.IdempotencyResult, error) {
+	_, prior, err := s.ClaimOwned(ctx, key)
+	return prior, err
+}
+
+// ClaimOwned implements middleware.OwnedIdempotencyStore, returning a handle
+// bound to the claim's nonce so Save and Release check ownership via Lua CAS.
+func (s *Store) ClaimOwned(ctx context.Context, key string) (middleware.ClaimHandle, *middleware.IdempotencyResult, error) {
 	nonce := s.newNonce()
 	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
 	if err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
 	}
 
 	setArgs := goredis.SetArgs{
@@ -143,22 +172,22 @@ func (s *Store) Claim(ctx context.Context, key string) (*middleware.IdempotencyR
 	prior, err := s.client.SetArgs(ctx, s.prefix+key, inflight, setArgs).Result()
 	if err != nil {
 		if errors.Is(err, goredis.Nil) {
-			return nil, nil
+			return &claimHandle{store: s, key: key, inflight: string(inflight)}, nil, nil
 		}
 
-		return nil, fmt.Errorf("spark/middleware/redis: claim: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: claim: %w", err)
 	}
 
 	var e entry
 	if err := json.Unmarshal([]byte(prior), &e); err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
 	}
 
 	if e.Status == statusInflight {
 		if e.Nonce == nonce {
-			return nil, nil
+			return &claimHandle{store: s, key: key, inflight: string(inflight)}, nil, nil
 		}
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	}
 
 	out := &middleware.IdempotencyResult{Hash: e.Hash}
@@ -168,12 +197,35 @@ func (s *Store) Claim(ctx context.Context, key string) (*middleware.IdempotencyR
 	if len(e.Result) > 0 {
 		out.Result = e.Result
 	}
-	return out, nil
+	return nil, out, nil
 }
 
-// Save implements middleware.IdempotencyStore. The Result field must be
-// []byte (configure middleware.IdempotencyConfig.Codec to satisfy this).
-func (s *Store) Save(ctx context.Context, key string, r middleware.IdempotencyResult) error {
+type claimHandle struct {
+	store    *Store
+	key      string
+	inflight string
+}
+
+func (h *claimHandle) Save(ctx context.Context, r middleware.IdempotencyResult) error {
+	data, err := encodeResult(r)
+	if err != nil {
+		return err
+	}
+	if err := casSaveScript.Run(ctx, h.store.client, []string{h.store.prefix + h.key},
+		h.inflight, data, strconv.FormatInt(h.store.completedTTL.Milliseconds(), 10)).Err(); err != nil {
+		return fmt.Errorf("spark/middleware/redis: save: %w", err)
+	}
+	return nil
+}
+
+func (h *claimHandle) Release(ctx context.Context) error {
+	if err := casReleaseScript.Run(ctx, h.store.client, []string{h.store.prefix + h.key}, h.inflight).Err(); err != nil {
+		return fmt.Errorf("spark/middleware/redis: release: %w", err)
+	}
+	return nil
+}
+
+func encodeResult(r middleware.IdempotencyResult) ([]byte, error) {
 	e := entry{Status: statusDone, Hash: r.Hash}
 	if r.Err != nil {
 		e.ErrMsg = r.Err.Error()
@@ -181,13 +233,23 @@ func (s *Store) Save(ctx context.Context, key string, r middleware.IdempotencyRe
 	if r.Result != nil {
 		data, ok := r.Result.([]byte)
 		if !ok {
-			return fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Result)
+			return nil, fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Result)
 		}
 		e.Result = data
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		return fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
+		return nil, fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
+	}
+	return data, nil
+}
+
+// Save implements middleware.IdempotencyStore. The Result field must be
+// []byte (configure middleware.IdempotencyConfig.Codec to satisfy this).
+func (s *Store) Save(ctx context.Context, key string, r middleware.IdempotencyResult) error {
+	data, err := encodeResult(r)
+	if err != nil {
+		return err
 	}
 	if err := s.client.Set(ctx, s.prefix+key, data, s.completedTTL).Err(); err != nil {
 		return fmt.Errorf("spark/middleware/redis: save: %w", err)
@@ -202,3 +264,5 @@ func (s *Store) Release(ctx context.Context, key string) error {
 	}
 	return nil
 }
+
+var _ middleware.OwnedIdempotencyStore = (*Store)(nil)

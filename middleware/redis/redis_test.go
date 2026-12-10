@@ -144,3 +144,41 @@ func TestSaveRejectsNonByteResult(t *testing.T) {
 		t.Fatal("expected error for non-[]byte result")
 	}
 }
+
+func TestStaleClaimCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
+	store, mr := newStore(t)
+	ctx := context.Background()
+
+	stale, prior, err := store.ClaimOwned(ctx, "k")
+	if err != nil || prior != nil || stale == nil {
+		t.Fatalf("first ClaimOwned: handle=%v prior=%v err=%v", stale, prior, err)
+	}
+
+	// Simulate slow handler exceeding InflightTTL.
+	mr.FastForward(2 * time.Second)
+
+	fresh, prior, err := store.ClaimOwned(ctx, "k")
+	if err != nil || prior != nil || fresh == nil {
+		t.Fatalf("second ClaimOwned: handle=%v prior=%v err=%v", fresh, prior, err)
+	}
+	if err := fresh.Save(ctx, middleware.IdempotencyResult{Result: []byte(`"fresh"`), Hash: 7}); err != nil {
+		t.Fatalf("fresh Save: %v", err)
+	}
+
+	// Stale worker failing late must NOT delete the completed result.
+	if err := stale.Release(ctx); err != nil {
+		t.Fatalf("stale Release: %v", err)
+	}
+	// Stale worker succeeding late must NOT overwrite the completed result.
+	if err := stale.Save(ctx, middleware.IdempotencyResult{Result: []byte(`"stale"`), Hash: 99}); err != nil {
+		t.Fatalf("stale Save: %v", err)
+	}
+
+	_, got, err := store.ClaimOwned(ctx, "k")
+	if err != nil || got == nil {
+		t.Fatalf("expected fresh cached result, got prior=%v err=%v", got, err)
+	}
+	if string(got.Result.([]byte)) != `"fresh"` || got.Hash != 7 {
+		t.Fatalf("entry was corrupted by stale claim: %+v", got)
+	}
+}
