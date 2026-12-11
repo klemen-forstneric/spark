@@ -106,21 +106,14 @@ type IdempotencyConfig struct {
 // (spark.WithIdempotencyKey) or, if absent, from the command itself when it
 // implements spark.Keyed.
 //
-// store is required (panics if nil). codec wraps result values for
-// cross-process stores (nil passes values through as-is for in-memory stores).
-// hasher enables payload binding (nil disables the check). logger reports
-// store failures at Warn level (nil defaults to spark.NopLogger).
+// store and logger are required (pass spark.NopLogger to silence warnings).
+// codec wraps result values for cross-process stores (nil passes values
+// through as-is for in-memory stores). hasher enables payload binding (nil
+// disables the check).
 //
 // Order matters: Idempotent must sit outside Retry. Otherwise the second
 // retry attempt hits the cache instead of re-executing the work.
 func Idempotent(store IdempotencyStore, codec Codec, hasher Hasher, logger spark.LoggerCtx, cfg IdempotencyConfig) spark.Middleware {
-	if store == nil {
-		panic("spark/middleware: store is required")
-	}
-	if logger == nil {
-		logger = spark.NopLogger
-	}
-
 	return func(next spark.Next) spark.Next {
 		return func(ctx context.Context, cmd spark.Command) (any, error) {
 			key, fromContext, ok := extractKey(ctx, cmd)
