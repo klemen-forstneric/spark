@@ -16,43 +16,48 @@ import (
 // double, or wire a testify mock with stateful callbacks.
 type fakeStore struct {
 	mu       sync.Mutex
-	entries  map[string]middleware.IdempotencyResult
+	entries  map[string]middleware.Result
 	inflight map[string]bool
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		entries:  map[string]middleware.IdempotencyResult{},
+		entries:  map[string]middleware.Result{},
 		inflight: map[string]bool{},
 	}
 }
 
-func (s *fakeStore) Claim(_ context.Context, key string) (*middleware.IdempotencyResult, error) {
+func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.entries[key]; ok {
-		return &r, nil
+		return nil, &r, nil
 	}
 	if s.inflight[key] {
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return nil, nil
+	return &fakeLease{store: s, key: key}, nil, nil
 }
 
-func (s *fakeStore) Save(_ context.Context, key string, r middleware.IdempotencyResult) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.entries[key] = r
-	delete(s.inflight, key)
+type fakeLease struct {
+	store *fakeStore
+	key   string
+}
+
+func (l *fakeLease) Complete(_ context.Context, r middleware.Result) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	l.store.entries[l.key] = r
+	delete(l.store.inflight, l.key)
 	return nil
 }
 
-func (s *fakeStore) Release(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.entries, key)
-	delete(s.inflight, key)
+func (l *fakeLease) Release(_ context.Context) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	delete(l.store.entries, l.key)
+	delete(l.store.inflight, l.key)
 	return nil
 }
 
@@ -226,7 +231,7 @@ func TestMiddlewareOrder(t *testing.T) {
 
 func TestIdempotencyCacheHit(t *testing.T) {
 	store := newFakeStore()
-	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{Store: store})))
+	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, nil, spark.NopLogger)))
 	svc := &userService{}
 	if err := router.Register(svc); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -298,7 +303,7 @@ func (panicker) Handle(_ context.Context, _ Boom) error {
 func TestIdempotencyPayloadMismatch(t *testing.T) {
 	store := newFakeStore()
 	router := spark.NewRouter(spark.WithMiddleware(
-		middleware.Idempotent(middleware.IdempotencyConfig{Store: store, Hasher: middleware.JSONHasher{}}),
+		middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, middleware.JSONHasher{}, spark.NopLogger),
 	))
 	svc := &userService{}
 	if err := router.Register(svc); err != nil {
@@ -318,7 +323,7 @@ func TestIdempotencyPayloadMismatch(t *testing.T) {
 func TestIdempotencySamePayloadStillHits(t *testing.T) {
 	store := newFakeStore()
 	router := spark.NewRouter(spark.WithMiddleware(
-		middleware.Idempotent(middleware.IdempotencyConfig{Store: store, Hasher: middleware.JSONHasher{}}),
+		middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, middleware.JSONHasher{}, spark.NopLogger),
 	))
 	svc := &userService{}
 	if err := router.Register(svc); err != nil {
@@ -339,7 +344,7 @@ func TestIdempotencySamePayloadStillHits(t *testing.T) {
 
 func TestIdempotencyDetachedWrite(t *testing.T) {
 	store := newFakeStore()
-	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{Store: store})))
+	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, nil, spark.NopLogger)))
 	svc := &userService{}
 	if err := router.Register(svc); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -373,7 +378,7 @@ func TestIdempotencyDetachedWrite(t *testing.T) {
 func TestIdempotencyCacheHitWithCodec(t *testing.T) {
 	store := newFakeStore()
 	cdc := middleware.NewJSONCodec(middleware.NewRegistry(&User{}))
-	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{Store: store, Codec: cdc})))
+	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{}, store, cdc, nil, spark.NopLogger)))
 	svc := &userService{}
 	if err := router.Register(svc); err != nil {
 		t.Fatalf("Register: %v", err)
@@ -391,8 +396,8 @@ func TestIdempotencyCacheHitWithCodec(t *testing.T) {
 	store.mu.Lock()
 	entry := store.entries["key-codec"]
 	store.mu.Unlock()
-	if _, ok := entry.Result.([]byte); !ok {
-		t.Fatalf("stored Result is %T, want []byte (codec should have wrapped it)", entry.Result)
+	if _, ok := entry.Value.([]byte); !ok {
+		t.Fatalf("stored Value is %T, want []byte (codec should have wrapped it)", entry.Value)
 	}
 
 	rawSecond, err := router.Dispatch(ctx, CreateUser{Email: "ignored"})
@@ -413,7 +418,7 @@ func TestIdempotencyCacheHitWithCodec(t *testing.T) {
 
 func TestIdempotencyReleasesClaimOnPanic(t *testing.T) {
 	store := newFakeStore()
-	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{Store: store})))
+	router := spark.NewRouter(spark.WithMiddleware(middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, nil, spark.NopLogger)))
 	if err := router.Register(panicker{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}

@@ -43,33 +43,33 @@ func newStoreWithNonce(t *testing.T, nonces ...string) *Store {
 // retry case (issue #2985): the SET NX GET landed server-side, the
 // response was lost, and a second invocation reads back the marker we
 // just wrote. The same nonce tells us it's our own write, not a conflict.
-func TestClaimRetryWithSameNonceIsAcquired(t *testing.T) {
+func TestTryAcquireRetryWithSameNonceIsAcquired(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-A")
 	ctx := context.Background()
 
-	if _, err := store.Claim(ctx, "k"); err != nil {
-		t.Fatalf("first Claim: %v", err)
+	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
+		t.Fatalf("first TryAcquire: %v", err)
 	}
-	prior, err := store.Claim(ctx, "k")
+	lease, prior, err := store.TryAcquire(ctx, "k")
 	if err != nil {
-		t.Fatalf("retry Claim: %v", err)
+		t.Fatalf("retry TryAcquire: %v", err)
 	}
-	if prior != nil {
-		t.Fatalf("expected retry to be treated as acquired, got prior=%+v", prior)
+	if lease == nil || prior != nil {
+		t.Fatalf("expected retry to be treated as acquired, got lease=%v prior=%+v", lease, prior)
 	}
 }
 
 // TestClaimDifferentNonceIsConflict confirms the genuine in-flight path
 // still works: two distinct dispatchers will pick different nonces, and
 // the second must see ErrCommandInFlight.
-func TestClaimDifferentNonceIsConflict(t *testing.T) {
+func TestTryAcquireDifferentNonceIsConflict(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-B")
 	ctx := context.Background()
 
-	if _, err := store.Claim(ctx, "k"); err != nil {
-		t.Fatalf("first Claim: %v", err)
+	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
+		t.Fatalf("first TryAcquire: %v", err)
 	}
-	_, err := store.Claim(ctx, "k")
+	_, _, err := store.TryAcquire(ctx, "k")
 	if !errors.Is(err, middleware.ErrCommandInFlight) {
 		t.Fatalf("expected ErrCommandInFlight on distinct nonce, got %v", err)
 	}

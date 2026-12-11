@@ -12,48 +12,53 @@ import (
 // memStore is a minimal in-memory IdempotencyStore for tests.
 type memStore struct {
 	mu       sync.Mutex
-	entries  map[string]middleware.IdempotencyResult
+	entries  map[string]middleware.Result
 	inflight map[string]bool
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		entries:  map[string]middleware.IdempotencyResult{},
+		entries:  map[string]middleware.Result{},
 		inflight: map[string]bool{},
 	}
 }
 
-func (s *memStore) Claim(_ context.Context, key string) (*middleware.IdempotencyResult, error) {
+func (s *memStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.entries[key]; ok {
-		return &r, nil
+		return nil, &r, nil
 	}
 	if s.inflight[key] {
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return nil, nil
+	return &memLease{store: s, key: key}, nil, nil
 }
 
-func (s *memStore) Save(_ context.Context, key string, r middleware.IdempotencyResult) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.entries[key] = r
-	delete(s.inflight, key)
+type memLease struct {
+	store *memStore
+	key   string
+}
+
+func (l *memLease) Complete(_ context.Context, r middleware.Result) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	l.store.entries[l.key] = r
+	delete(l.store.inflight, l.key)
 	return nil
 }
 
-func (s *memStore) Release(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.entries, key)
-	delete(s.inflight, key)
+func (l *memLease) Release(_ context.Context) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	delete(l.store.entries, l.key)
+	delete(l.store.inflight, l.key)
 	return nil
 }
 
 // peek reports whether the given key is present in the store (entries or inflight).
-func (s *memStore) peek(key string) (middleware.IdempotencyResult, bool) {
+func (s *memStore) peek(key string) (middleware.Result, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.entries[key]
@@ -61,9 +66,9 @@ func (s *memStore) peek(key string) (middleware.IdempotencyResult, bool) {
 		return r, true
 	}
 	if s.inflight[key] {
-		return middleware.IdempotencyResult{}, true
+		return middleware.Result{}, true
 	}
-	return middleware.IdempotencyResult{}, false
+	return middleware.Result{}, false
 }
 
 // testCmd implements spark.Command with Type() == "test.cmd".
@@ -80,9 +85,8 @@ func TestIdempotent_QualifyByType_AppendsTypeToContextKey(t *testing.T) {
 	store := newMemStore()
 	calls := 0
 	mw := middleware.Idempotent(middleware.IdempotencyConfig{
-		Store:         store,
 		QualifyByType: true,
-	})
+	}, store, nil, nil, spark.NopLogger)
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) {
 		calls++
 		return "ok", nil
@@ -110,7 +114,7 @@ func TestIdempotent_QualifyByType_AppendsTypeToContextKey(t *testing.T) {
 func TestIdempotent_QualifyByType_DistinctTypesDoNotCollide(t *testing.T) {
 	store := newMemStore()
 	calls := 0
-	mw := middleware.Idempotent(middleware.IdempotencyConfig{Store: store, QualifyByType: true})
+	mw := middleware.Idempotent(middleware.IdempotencyConfig{QualifyByType: true}, store, nil, nil, spark.NopLogger)
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) { calls++; return nil, nil })
 
 	ctx := spark.WithIdempotencyKey(context.Background(), "evt-1")
@@ -125,7 +129,7 @@ func TestIdempotent_QualifyByType_DistinctTypesDoNotCollide(t *testing.T) {
 func TestIdempotent_QualifyByType_False_VerbatimKey(t *testing.T) {
 	store := newMemStore()
 	calls := 0
-	mw := middleware.Idempotent(middleware.IdempotencyConfig{Store: store})
+	mw := middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, nil, spark.NopLogger)
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) { calls++; return "ok", nil })
 
 	ctx := spark.WithIdempotencyKey(context.Background(), "evt-2")

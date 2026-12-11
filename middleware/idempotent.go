@@ -10,32 +10,35 @@ import (
 	"github.com/klemen-forstneric/spark"
 )
 
-// IdempotencyResult is the cached outcome of a previous dispatch keyed by an
+// Result is the cached outcome of a previous dispatch keyed by an
 // idempotency key. All fields are propagated back to the caller on a cache
 // hit; Hash is set only when the middleware was configured with a Hasher.
-type IdempotencyResult struct {
-	Result any
-	Err    error
-	Hash   uint64
+type Result struct {
+	Value any
+	Err   error
+	Hash  uint64
 }
 
-// IdempotencyStore persists idempotency claims and their outcomes. Backends
-// must implement Claim atomically: a key is either claimed by the caller or
+// Lease represents an owned in-flight lease on an idempotency key.
+type Lease interface {
+	// Complete records the result if this lease is still active.
+	Complete(ctx context.Context, result Result) error
+
+	// Release drops the lease without recording a result if it is still active.
+	Release(ctx context.Context) error
+}
+
+// IdempotencyStore persists idempotency leases and their results. Backends
+// must implement TryAcquire atomically: a key is either leased by the caller or
 // already present.
 type IdempotencyStore interface {
-	// Claim atomically claims key for the caller. The returned pointer is
-	// non-nil if a completed entry already exists, in which case the caller
-	// must return the cached result without invoking the handler. A nil
-	// pointer with a nil error means the caller has claimed the key and
-	// should proceed. ErrCommandInFlight is returned when another
-	// in-flight dispatch already holds the claim.
-	Claim(ctx context.Context, key string) (prior *IdempotencyResult, err error)
-
-	// Save records the outcome for a key previously claimed via Claim.
-	Save(ctx context.Context, key string, result IdempotencyResult) error
-
-	// Release drops a claim without recording an outcome.
-	Release(ctx context.Context, key string) error
+	// TryAcquire atomically acquires an in-flight lease on key for the caller.
+	// When a completed entry already exists, prior is non-nil and lease is nil,
+	// so the caller returns the cached result without invoking the handler.
+	// When lease is non-nil with nil prior and nil err, the caller owns the
+	// lease and must call Complete or Release on it. ErrCommandInFlight is
+	// returned when another in-flight dispatch already holds the lease.
+	TryAcquire(ctx context.Context, key string) (lease Lease, prior *Result, err error)
 }
 
 // Hasher computes a stable hash of a command's payload. When set on
@@ -73,33 +76,13 @@ var (
 
 	// ErrPayloadMismatch is returned when an idempotency key is reused with
 	// a different command payload than the original dispatch. Only emitted
-	// when IdempotencyConfig.Hasher is set.
+	// when a Hasher is provided to Idempotent.
 	ErrPayloadMismatch = errors.New("spark/middleware: idempotency key reused with different command payload")
 )
 
-// IdempotencyConfig configures the Idempotent middleware. Store is required;
-// all other fields are optional and have sensible zero-value defaults.
+// IdempotencyConfig configures the behavior of the Idempotent middleware.
+// All fields are optional and have sensible zero-value defaults.
 type IdempotencyConfig struct {
-	// Store is the backing IdempotencyStore. Required.
-	Store IdempotencyStore
-
-	// Logger reports store failures (failed Save/Release, orphan claim
-	// cleanup after panic) at Warn level. Defaults to spark.NopLogger if
-	// nil.
-	Logger spark.LoggerCtx
-
-	// Codec wraps result values for cross-process stores. Nil leaves
-	// results as opaque Go values, which only works for in-memory stores —
-	// any serializing store (Redis, Postgres, etc.) needs a codec to
-	// round-trip the result's Go type.
-	Codec Codec
-
-	// Hasher enables payload binding: the command payload is hashed at
-	// dispatch and compared to the cached payload hash on subsequent
-	// dispatches with the same key. A mismatch returns ErrPayloadMismatch.
-	// Nil disables the check.
-	Hasher Hasher
-
 	// RequireKey rejects dispatches that have no idempotency key (neither
 	// on the context via spark.WithIdempotencyKey nor via the spark.Keyed
 	// interface) with ErrMissingIdempotencyKey. When false, keyless
@@ -107,7 +90,7 @@ type IdempotencyConfig struct {
 	RequireKey bool
 
 	// CacheSuccessOnly stores only successful outcomes. Failed dispatches
-	// release their claim and can be retried with the same key. When
+	// release their lease and can be retried with the same key. When
 	// false (default), all outcomes are cached (Stripe-style semantics).
 	CacheSuccessOnly bool
 
@@ -123,18 +106,14 @@ type IdempotencyConfig struct {
 // (spark.WithIdempotencyKey) or, if absent, from the command itself when it
 // implements spark.Keyed.
 //
+// store and logger are required (pass spark.NopLogger to silence warnings).
+// codec wraps result values for cross-process stores (nil passes values
+// through as-is for in-memory stores). hasher enables payload binding (nil
+// disables the check).
+//
 // Order matters: Idempotent must sit outside Retry. Otherwise the second
 // retry attempt hits the cache instead of re-executing the work.
-//
-// Panics if cfg.Store is nil.
-func Idempotent(cfg IdempotencyConfig) spark.Middleware {
-	if cfg.Store == nil {
-		panic("spark/middleware: IdempotencyConfig.Store is required")
-	}
-	if cfg.Logger == nil {
-		cfg.Logger = spark.NopLogger
-	}
-
+func Idempotent(cfg IdempotencyConfig, store IdempotencyStore, codec Codec, hasher Hasher, logger spark.LoggerCtx) spark.Middleware {
 	return func(next spark.Next) spark.Next {
 		return func(ctx context.Context, cmd spark.Command) (any, error) {
 			key, fromContext, ok := extractKey(ctx, cmd)
@@ -149,46 +128,46 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 			}
 
 			var hash uint64
-			if cfg.Hasher != nil {
-				h, err := cfg.Hasher.Hash(cmd)
+			if hasher != nil {
+				h, err := hasher.Hash(cmd)
 				if err != nil {
 					return nil, err
 				}
 				hash = h
 			}
 
-			prior, err := cfg.Store.Claim(ctx, key)
+			lease, prior, err := store.TryAcquire(ctx, key)
 			if err != nil {
 				return nil, err
 			}
 			if prior != nil {
-				if cfg.Hasher != nil && prior.Hash != hash {
+				if hasher != nil && prior.Hash != hash {
 					return nil, ErrPayloadMismatch
 				}
-				result, err := unwrap(cfg.Codec, prior.Result)
+				result, err := unwrap(codec, prior.Value)
 				if err != nil {
 					return nil, fmt.Errorf("spark/middleware: decode cached result: %w", err)
 				}
 				return result, prior.Err
 			}
 
-			// We now own the claim. If next() panics before we record an
-			// outcome, the deferred Release prevents the claim from being
+			// We now own the lease. If next() panics before we record an
+			// outcome, the deferred Release prevents the lease from being
 			// orphaned until TTL. Once next() returns we own the cleanup
 			// explicitly below, so the defer becomes a no-op.
-			claimed := true
+			leased := true
 			defer func() {
-				if !claimed {
+				if !leased {
 					return
 				}
-				if relErr := cfg.Store.Release(context.WithoutCancel(ctx), key); relErr != nil {
-					cfg.Logger.Warn(ctx, "spark/middleware: failed to release orphan idempotency claim",
+				if relErr := lease.Release(context.WithoutCancel(ctx)); relErr != nil {
+					logger.Warn(ctx, "spark/middleware: failed to release orphan idempotency lease",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
 			}()
 
 			result, err := next(ctx, cmd)
-			claimed = false
+			leased = false
 
 			// The dispatch has already happened; the cache write is best
 			// effort and must not be cancelled by an upstream context
@@ -198,26 +177,26 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 			writeCtx := context.WithoutCancel(ctx)
 
 			if err != nil && cfg.CacheSuccessOnly {
-				if relErr := cfg.Store.Release(writeCtx, key); relErr != nil {
-					cfg.Logger.Warn(ctx, "spark/middleware: failed to release idempotency claim",
+				if relErr := lease.Release(writeCtx); relErr != nil {
+					logger.Warn(ctx, "spark/middleware: failed to release idempotency lease",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
 				return result, err
 			}
 
-			stored, wrapErr := wrap(cfg.Codec, result)
+			stored, wrapErr := wrap(codec, result)
 			if wrapErr != nil {
-				cfg.Logger.Warn(ctx, "spark/middleware: failed to encode result for caching",
+				logger.Warn(ctx, "spark/middleware: failed to encode result for caching",
 					"key", key, "command", cmd.Type(), "error", wrapErr.Error())
-				if relErr := cfg.Store.Release(writeCtx, key); relErr != nil {
-					cfg.Logger.Warn(ctx, "spark/middleware: failed to release idempotency claim after encode failure",
+				if relErr := lease.Release(writeCtx); relErr != nil {
+					logger.Warn(ctx, "spark/middleware: failed to release idempotency lease after encode failure",
 						"key", key, "command", cmd.Type(), "error", relErr.Error())
 				}
 				return result, err
 			}
-			if saveErr := cfg.Store.Save(writeCtx, key, IdempotencyResult{Result: stored, Err: err, Hash: hash}); saveErr != nil {
-				cfg.Logger.Warn(ctx, "spark/middleware: failed to save idempotency result",
-					"key", key, "command", cmd.Type(), "error", saveErr.Error())
+			if compErr := lease.Complete(writeCtx, Result{Value: stored, Err: err, Hash: hash}); compErr != nil {
+				logger.Warn(ctx, "spark/middleware: failed to complete idempotency lease",
+					"key", key, "command", cmd.Type(), "error", compErr.Error())
 			}
 			return result, err
 		}

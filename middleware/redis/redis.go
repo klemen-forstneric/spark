@@ -1,10 +1,10 @@
 // Package redis provides a Redis-backed implementation of
 // middleware.IdempotencyStore for use with the Idempotent middleware.
 //
-// A Codec (configured via middleware.IdempotencyConfig.Codec) is required.
+// A Codec (passed to middleware.Idempotent) is required.
 // Results round-trip across the Redis boundary as []byte, so the middleware
-// must wrap them via a Codec before Save and unwrap them after Claim. Save
-// returns an error if the result is not already []byte.
+// must wrap them via a Codec before Complete and unwrap them after TryAcquire.
+// Complete returns an error if the result is not already []byte.
 //
 // Errors are serialized as their Error() string and reconstructed via
 // errors.New on cache hit — this loses error type identity, so errors.Is
@@ -16,11 +16,11 @@
 // connection drops mid-response. For a naive `SET NX GET` that means the
 // first attempt could succeed server-side but the response is lost, and the
 // retry would see the key we just wrote and report "already exists" — the
-// caller would treat their own claim as a conflict (see
-// https://github.com/redis/go-redis/issues/2985). To stay safe, every Claim
-// stamps a random nonce into the inflight marker; if a retry reads back a
-// marker carrying our nonce, we recognise it as our own write and treat the
-// claim as acquired.
+// caller would treat their own lease as a conflict (see
+// https://github.com/redis/go-redis/issues/2985). To stay safe, every
+// TryAcquire stamps a random nonce into the inflight marker; if a retry reads
+// back a marker carrying our nonce, we recognise it as our own write and treat
+// the lease as acquired.
 package redis
 
 import (
@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -37,14 +38,33 @@ import (
 	"github.com/klemen-forstneric/spark/middleware"
 )
 
-const (
-	defaultPrefix       = "spark:idem:"
-	defaultInflightTTL  = 30 * time.Second
-	defaultCompletedTTL = 24 * time.Hour
+type entryStatus string
 
-	statusInflight = "inflight"
-	statusDone     = "done"
+const (
+	statusInflight entryStatus = "inflight"
+	statusDone     entryStatus = "done"
 )
+
+// completeScript writes the completed entry only if the key still holds this
+// lease's exact inflight JSON marker, preventing a slow worker whose inflight
+// TTL expired from overwriting a newer worker's entry.
+var completeScript = goredis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+	redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3])
+	return 1
+end
+return 0
+`)
+
+// releaseScript deletes the key only if it still holds this lease's exact
+// inflight JSON marker, preventing a timed-out worker from deleting a retry's
+// in-flight or completed entry.
+var releaseScript = goredis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+	return redis.call("del", KEYS[1])
+end
+return 0
+`)
 
 // Config tunes a Store's behaviour. All fields are optional; the zero
 // value is valid and uses the defaults documented below.
@@ -52,10 +72,10 @@ type Config struct {
 	// Prefix is prepended to every key. Defaults to "spark:idem:".
 	Prefix string
 
-	// InflightTTL bounds how long an unfinished claim can block other
+	// InflightTTL bounds how long an unfinished lease can block other
 	// dispatchers. Make it longer than the p99 handler duration so
 	// well-behaved dispatches never expire mid-flight, but short enough
-	// that an orphaned claim from a crashed process is reclaimable in an
+	// that an orphaned lease from a crashed process is reclaimable in an
 	// acceptable window. Defaults to 30 seconds.
 	InflightTTL time.Duration
 
@@ -88,117 +108,146 @@ func NewStore(client goredis.UniversalClient, cfg Config) *Store {
 		newNonce:     cryptoNonce,
 	}
 	if s.prefix == "" {
-		s.prefix = defaultPrefix
+		s.prefix = "spark:idem:"
 	}
 	if s.inflightTTL <= 0 {
-		s.inflightTTL = defaultInflightTTL
+		s.inflightTTL = 30 * time.Second
 	}
 	if s.completedTTL <= 0 {
-		s.completedTTL = defaultCompletedTTL
+		s.completedTTL = 24 * time.Hour
 	}
 	return s
 }
 
 // cryptoNonce returns 128 bits of randomness as a 32-char hex string.
-// Wide enough that two concurrent claims will never collide on it.
+// Wide enough that two concurrent leases will never collide on it.
 func cryptoNonce() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
 
-// entry is the on-wire representation of a claim or completed outcome.
+// entry is the on-wire representation of an in-flight lease or completed outcome.
 // Nonce is set only on inflight entries and is used to recognise our own
-// writes if go-redis transparently retries the Claim command.
+// writes if go-redis transparently retries the TryAcquire command.
 type entry struct {
-	Status string `json:"s"`
-	Nonce  string `json:"n,omitempty"`
-	Result []byte `json:"r,omitempty"`
-	ErrMsg string `json:"e,omitempty"`
-	Hash   uint64 `json:"h,omitempty"`
+	Status entryStatus `json:"s"`
+	Nonce  string      `json:"n,omitempty"`
+	Result []byte      `json:"r,omitempty"`
+	ErrMsg string      `json:"e,omitempty"`
+	Hash   uint64      `json:"h,omitempty"`
 }
 
-// Claim implements middleware.IdempotencyStore. The atomic check-and-set
+// TryAcquire implements middleware.IdempotencyStore. The atomic check-and-set
 // uses `SET ... NX GET PX <ttl>`: if the key is absent we set the inflight
-// marker and the command returns nil; if the key is present NX suppresses
+// marker and return an active Lease; if the key is present NX suppresses
 // the write and GET returns the existing value. Requires Redis 7.0+.
 //
 // The inflight marker carries a fresh nonce. If go-redis transparently
 // retries this command after the first attempt landed on the server but
 // the response was lost, the retry's GET will return the marker we just
-// wrote; we recognise our own nonce and treat the claim as acquired.
-func (s *Store) Claim(ctx context.Context, key string) (*middleware.IdempotencyResult, error) {
+// wrote; we recognise our own nonce and treat the lease as acquired.
+func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, *middleware.Result, error) {
 	nonce := s.newNonce()
 	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
 	if err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
 	}
 
-	setArgs := goredis.SetArgs{
+	args := goredis.SetArgs{
 		Mode: "NX",
 		Get:  true,
 		TTL:  s.inflightTTL,
 	}
 
-	prior, err := s.client.SetArgs(ctx, s.prefix+key, inflight, setArgs).Result()
+	prior, err := s.client.SetArgs(ctx, s.prefix+key, inflight, args).Result()
+	if errors.Is(err, goredis.Nil) {
+		return &lease{
+			store:    s,
+			key:      key,
+			inflight: string(inflight),
+		}, nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, goredis.Nil) {
-			return nil, nil
-		}
-
-		return nil, fmt.Errorf("spark/middleware/redis: claim: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: acquire: %w", err)
 	}
 
 	var e entry
 	if err := json.Unmarshal([]byte(prior), &e); err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
 	}
 
-	if e.Status == statusInflight {
-		if e.Nonce == nonce {
-			return nil, nil
+	switch {
+	case e.Status == statusInflight && e.Nonce == nonce:
+		return &lease{
+			store:    s,
+			key:      key,
+			inflight: string(inflight),
+		}, nil, nil
+	case e.Status == statusInflight:
+		return nil, nil, middleware.ErrCommandInFlight
+	case e.Status == statusDone:
+		var value any
+		if len(e.Result) > 0 {
+			value = e.Result
 		}
-		return nil, middleware.ErrCommandInFlight
+		var err error
+		if e.ErrMsg != "" {
+			err = errors.New(e.ErrMsg)
+		}
+		return nil, &middleware.Result{
+			Value: value,
+			Err:   err,
+			Hash:  e.Hash,
+		}, nil
+	default:
+		return nil, nil, fmt.Errorf("spark/middleware/redis: unknown entry status %q", e.Status)
 	}
-
-	out := &middleware.IdempotencyResult{Hash: e.Hash}
-	if e.ErrMsg != "" {
-		out.Err = errors.New(e.ErrMsg)
-	}
-	if len(e.Result) > 0 {
-		out.Result = e.Result
-	}
-	return out, nil
 }
 
-// Save implements middleware.IdempotencyStore. The Result field must be
-// []byte (configure middleware.IdempotencyConfig.Codec to satisfy this).
-func (s *Store) Save(ctx context.Context, key string, r middleware.IdempotencyResult) error {
-	e := entry{Status: statusDone, Hash: r.Hash}
+type lease struct {
+	store    *Store
+	key      string
+	inflight string
+}
+
+// Complete records the result if this lease's inflight marker is still active.
+// The Value field must be []byte (pass a Codec to middleware.Idempotent).
+func (l *lease) Complete(ctx context.Context, r middleware.Result) error {
+	var errMsg string
 	if r.Err != nil {
-		e.ErrMsg = r.Err.Error()
+		errMsg = r.Err.Error()
 	}
-	if r.Result != nil {
-		data, ok := r.Result.([]byte)
+	var result []byte
+	if r.Value != nil {
+		data, ok := r.Value.([]byte)
 		if !ok {
-			return fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Result)
+			return fmt.Errorf("spark/middleware/redis: result value must be []byte (pass a Codec to middleware.Idempotent), got %T", r.Value)
 		}
-		e.Result = data
+		result = data
 	}
-	data, err := json.Marshal(e)
+	data, err := json.Marshal(entry{
+		Status: statusDone,
+		Result: result,
+		ErrMsg: errMsg,
+		Hash:   r.Hash,
+	})
 	if err != nil {
 		return fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
 	}
-	if err := s.client.Set(ctx, s.prefix+key, data, s.completedTTL).Err(); err != nil {
-		return fmt.Errorf("spark/middleware/redis: save: %w", err)
+	if err := completeScript.Run(ctx, l.store.client, []string{l.store.prefix + l.key},
+		l.inflight, data, strconv.FormatInt(l.store.completedTTL.Milliseconds(), 10)).Err(); err != nil {
+		return fmt.Errorf("spark/middleware/redis: complete: %w", err)
 	}
 	return nil
 }
 
-// Release implements middleware.IdempotencyStore.
-func (s *Store) Release(ctx context.Context, key string) error {
-	if err := s.client.Del(ctx, s.prefix+key).Err(); err != nil {
+// Release deletes the key if this lease's inflight marker is still active.
+func (l *lease) Release(ctx context.Context) error {
+	if err := releaseScript.Run(ctx, l.store.client, []string{l.store.prefix + l.key}, l.inflight).Err(); err != nil {
 		return fmt.Errorf("spark/middleware/redis: release: %w", err)
 	}
 	return nil
 }
+
+var _ middleware.IdempotencyStore = (*Store)(nil)
