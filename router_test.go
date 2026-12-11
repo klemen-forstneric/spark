@@ -27,7 +27,7 @@ func newFakeStore() *fakeStore {
 	}
 }
 
-func (s *fakeStore) Acquire(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
+func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.entries[key]; ok {

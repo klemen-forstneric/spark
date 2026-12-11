@@ -3,7 +3,7 @@
 //
 // A Codec (configured via middleware.IdempotencyConfig.Codec) is required.
 // Results round-trip across the Redis boundary as []byte, so the middleware
-// must wrap them via a Codec before Save and unwrap them after Acquire. Save
+// must wrap them via a Codec before Save and unwrap them after TryAcquire. Save
 // returns an error if the result is not already []byte.
 //
 // Errors are serialized as their Error() string and reconstructed via
@@ -17,7 +17,7 @@
 // first attempt could succeed server-side but the response is lost, and the
 // retry would see the key we just wrote and report "already exists" — the
 // caller would treat their own claim as a conflict (see
-// https://github.com/redis/go-redis/issues/2985). To stay safe, every Acquire
+// https://github.com/redis/go-redis/issues/2985). To stay safe, every TryAcquire
 // stamps a random nonce into the inflight marker; if a retry reads back a
 // marker carrying our nonce, we recognise it as our own write and treat the
 // lease as acquired.
@@ -140,7 +140,7 @@ type entry struct {
 	Hash   uint64 `json:"h,omitempty"`
 }
 
-// Acquire implements middleware.IdempotencyStore. The atomic check-and-set
+// TryAcquire implements middleware.IdempotencyStore. The atomic check-and-set
 // uses `SET ... NX GET PX <ttl>`: if the key is absent we set the inflight
 // marker and return an owned Lease; if the key is present NX suppresses
 // the write and GET returns the existing value. Requires Redis 7.0+.
@@ -149,7 +149,7 @@ type entry struct {
 // retries this command after the first attempt landed on the server but
 // the response was lost, the retry's GET will return the marker we just
 // wrote; we recognise our own nonce and treat the lease as acquired.
-func (s *Store) Acquire(ctx context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
+func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
 	nonce := s.newNonce()
 	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
 	if err != nil {

@@ -29,16 +29,16 @@ type Lease interface {
 }
 
 // IdempotencyStore persists idempotency leases and their outcomes. Backends
-// must implement Acquire atomically: a key is either leased by the caller or
+// must implement TryAcquire atomically: a key is either leased by the caller or
 // already present.
 type IdempotencyStore interface {
-	// Acquire atomically acquires an in-flight lease on key for the caller.
+	// TryAcquire atomically acquires an in-flight lease on key for the caller.
 	// When a completed entry already exists, prior is non-nil and lease is nil,
 	// so the caller returns the cached result without invoking the handler.
 	// When lease is non-nil with nil prior and nil err, the caller owns the
 	// lease and must call Save or Release on it. ErrCommandInFlight is returned
 	// when another in-flight dispatch already holds the lease.
-	Acquire(ctx context.Context, key string) (lease Lease, prior *IdempotencyResult, err error)
+	TryAcquire(ctx context.Context, key string) (lease Lease, prior *IdempotencyResult, err error)
 }
 
 // Hasher computes a stable hash of a command's payload. When set on
@@ -160,7 +160,7 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				hash = h
 			}
 
-			lease, prior, err := cfg.Store.Acquire(ctx, key)
+			lease, prior, err := cfg.Store.TryAcquire(ctx, key)
 			if err != nil {
 				return nil, err
 			}
