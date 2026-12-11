@@ -84,8 +84,7 @@ func (otherTestCmd) Type() string { return "test.other" }
 func TestIdempotent_QualifyByType_AppendsTypeToContextKey(t *testing.T) {
 	store := newMemStore()
 	calls := 0
-	mw := middleware.Idempotent(middleware.IdempotencyConfig{
-		Store:         store,
+	mw := middleware.Idempotent(store, nil, nil, nil, middleware.IdempotencyConfig{
 		QualifyByType: true,
 	})
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) {
@@ -115,7 +114,7 @@ func TestIdempotent_QualifyByType_AppendsTypeToContextKey(t *testing.T) {
 func TestIdempotent_QualifyByType_DistinctTypesDoNotCollide(t *testing.T) {
 	store := newMemStore()
 	calls := 0
-	mw := middleware.Idempotent(middleware.IdempotencyConfig{Store: store, QualifyByType: true})
+	mw := middleware.Idempotent(store, nil, nil, nil, middleware.IdempotencyConfig{QualifyByType: true})
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) { calls++; return nil, nil })
 
 	ctx := spark.WithIdempotencyKey(context.Background(), "evt-1")
@@ -130,7 +129,7 @@ func TestIdempotent_QualifyByType_DistinctTypesDoNotCollide(t *testing.T) {
 func TestIdempotent_QualifyByType_False_VerbatimKey(t *testing.T) {
 	store := newMemStore()
 	calls := 0
-	mw := middleware.Idempotent(middleware.IdempotencyConfig{Store: store})
+	mw := middleware.Idempotent(store, nil, nil, nil, middleware.IdempotencyConfig{})
 	next := mw(func(ctx context.Context, cmd spark.Command) (any, error) { calls++; return "ok", nil })
 
 	ctx := spark.WithIdempotencyKey(context.Background(), "evt-2")

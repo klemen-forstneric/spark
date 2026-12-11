@@ -1,7 +1,7 @@
 // Package redis provides a Redis-backed implementation of
 // middleware.IdempotencyStore for use with the Idempotent middleware.
 //
-// A Codec (configured via middleware.IdempotencyConfig.Codec) is required.
+// A Codec (passed to middleware.Idempotent) is required.
 // Results round-trip across the Redis boundary as []byte, so the middleware
 // must wrap them via a Codec before Complete and unwrap them after TryAcquire.
 // Complete returns an error if the result is not already []byte.
@@ -212,7 +212,7 @@ type lease struct {
 }
 
 // Complete records the result if this lease's inflight marker is still active.
-// The Value field must be []byte (configure middleware.IdempotencyConfig.Codec).
+// The Value field must be []byte (pass a Codec to middleware.Idempotent).
 func (l *lease) Complete(ctx context.Context, r middleware.Result) error {
 	var errMsg string
 	if r.Err != nil {
@@ -222,7 +222,7 @@ func (l *lease) Complete(ctx context.Context, r middleware.Result) error {
 	if r.Value != nil {
 		data, ok := r.Value.([]byte)
 		if !ok {
-			return fmt.Errorf("spark/middleware/redis: result value must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Value)
+			return fmt.Errorf("spark/middleware/redis: result value must be []byte (pass a Codec to middleware.Idempotent), got %T", r.Value)
 		}
 		result = data
 	}
