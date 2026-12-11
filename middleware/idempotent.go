@@ -10,41 +10,35 @@ import (
 	"github.com/klemen-forstneric/spark"
 )
 
-// Outcome is the cached outcome of a previous dispatch keyed by an
+// Result is the cached outcome of a previous dispatch keyed by an
 // idempotency key. All fields are propagated back to the caller on a cache
 // hit; Hash is set only when the middleware was configured with a Hasher.
-type Outcome struct {
-	Result any
-	Err    error
-	Hash   uint64
+type Result struct {
+	Value any
+	Err   error
+	Hash  uint64
 }
 
-// Lease represents either an active in-flight lease on an idempotency key or
-// an already-completed entry (when Outcome() is non-nil).
+// Lease represents an owned in-flight lease on an idempotency key.
 type Lease interface {
-	// Outcome returns the cached outcome if the key was already completed,
-	// or nil when the caller holds an active in-flight lease.
-	Outcome() *Outcome
+	// Complete records the result if this lease is still active.
+	Complete(ctx context.Context, result Result) error
 
-	// Complete records the outcome if this lease is still active.
-	Complete(ctx context.Context, outcome Outcome) error
-
-	// Release drops the lease without recording an outcome if it is still active.
+	// Release drops the lease without recording a result if it is still active.
 	Release(ctx context.Context) error
 }
 
-// IdempotencyStore persists idempotency leases and their outcomes. Backends
+// IdempotencyStore persists idempotency leases and their results. Backends
 // must implement TryAcquire atomically: a key is either leased by the caller or
 // already present.
 type IdempotencyStore interface {
 	// TryAcquire atomically acquires an in-flight lease on key for the caller.
-	// When a completed entry already exists, the returned Lease is already
-	// completed (lease.Outcome() != nil) so the caller returns the cached
-	// outcome without invoking the handler. When lease.Outcome() == nil, the
-	// caller owns the active lease and must call Complete or Release on it.
-	// ErrCommandInFlight is returned when another in-flight dispatch already
-	// holds the lease.
-	TryAcquire(ctx context.Context, key string) (Lease, error)
+	// When a completed entry already exists, prior is non-nil and lease is nil,
+	// so the caller returns the cached result without invoking the handler.
+	// When lease is non-nil with nil prior and nil err, the caller owns the
+	// lease and must call Complete or Release on it. ErrCommandInFlight is
+	// returned when another in-flight dispatch already holds the lease.
+	TryAcquire(ctx context.Context, key string) (lease Lease, prior *Result, err error)
 }
 
 // Hasher computes a stable hash of a command's payload. When set on
@@ -166,15 +160,15 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				hash = h
 			}
 
-			lease, err := cfg.Store.TryAcquire(ctx, key)
+			lease, prior, err := cfg.Store.TryAcquire(ctx, key)
 			if err != nil {
 				return nil, err
 			}
-			if prior := lease.Outcome(); prior != nil {
+			if prior != nil {
 				if cfg.Hasher != nil && prior.Hash != hash {
 					return nil, ErrPayloadMismatch
 				}
-				result, err := unwrap(cfg.Codec, prior.Result)
+				result, err := unwrap(cfg.Codec, prior.Value)
 				if err != nil {
 					return nil, fmt.Errorf("spark/middleware: decode cached result: %w", err)
 				}
@@ -224,7 +218,7 @@ func Idempotent(cfg IdempotencyConfig) spark.Middleware {
 				}
 				return result, err
 			}
-			if compErr := lease.Complete(writeCtx, Outcome{Result: stored, Err: err, Hash: hash}); compErr != nil {
+			if compErr := lease.Complete(writeCtx, Result{Value: stored, Err: err, Hash: hash}); compErr != nil {
 				cfg.Logger.Warn(ctx, "spark/middleware: failed to complete idempotency lease",
 					"key", key, "command", cmd.Type(), "error", compErr.Error())
 			}

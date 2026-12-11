@@ -147,11 +147,11 @@ type entry struct {
 // retries this command after the first attempt landed on the server but
 // the response was lost, the retry's GET will return the marker we just
 // wrote; we recognise our own nonce and treat the lease as acquired.
-func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, error) {
+func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, *middleware.Result, error) {
 	nonce := s.newNonce()
 	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
 	if err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: encode inflight marker: %w", err)
 	}
 
 	args := goredis.SetArgs{
@@ -166,15 +166,15 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, e
 			store:    s,
 			key:      key,
 			inflight: string(inflight),
-		}, nil
+		}, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: acquire: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: acquire: %w", err)
 	}
 
 	var e entry
 	if err := json.Unmarshal([]byte(prior), &e); err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: decode entry: %w", err)
 	}
 
 	switch {
@@ -183,20 +183,20 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, e
 			store:    s,
 			key:      key,
 			inflight: string(inflight),
-		}, nil
+		}, nil, nil
 	case e.Status == statusInflight:
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	case e.Status == statusDone:
-		out := &middleware.Outcome{Hash: e.Hash}
+		out := &middleware.Result{Hash: e.Hash}
 		if e.ErrMsg != "" {
 			out.Err = errors.New(e.ErrMsg)
 		}
 		if len(e.Result) > 0 {
-			out.Result = e.Result
+			out.Value = e.Result
 		}
-		return &lease{outcome: out}, nil
+		return nil, out, nil
 	default:
-		return nil, fmt.Errorf("spark/middleware/redis: unknown entry status %q", e.Status)
+		return nil, nil, fmt.Errorf("spark/middleware/redis: unknown entry status %q", e.Status)
 	}
 }
 
@@ -204,27 +204,19 @@ type lease struct {
 	store    *Store
 	key      string
 	inflight string
-	outcome  *middleware.Outcome
 }
 
-func (l *lease) Outcome() *middleware.Outcome {
-	return l.outcome
-}
-
-// Complete records the outcome if this lease's inflight marker is still active.
-// The Result field must be []byte (configure middleware.IdempotencyConfig.Codec).
-func (l *lease) Complete(ctx context.Context, o middleware.Outcome) error {
-	if l.outcome != nil {
-		return nil
+// Complete records the result if this lease's inflight marker is still active.
+// The Value field must be []byte (configure middleware.IdempotencyConfig.Codec).
+func (l *lease) Complete(ctx context.Context, r middleware.Result) error {
+	e := entry{Status: statusDone, Hash: r.Hash}
+	if r.Err != nil {
+		e.ErrMsg = r.Err.Error()
 	}
-	e := entry{Status: statusDone, Hash: o.Hash}
-	if o.Err != nil {
-		e.ErrMsg = o.Err.Error()
-	}
-	if o.Result != nil {
-		data, ok := o.Result.([]byte)
+	if r.Value != nil {
+		data, ok := r.Value.([]byte)
 		if !ok {
-			return fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", o.Result)
+			return fmt.Errorf("spark/middleware/redis: result value must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Value)
 		}
 		e.Result = data
 	}
@@ -241,9 +233,6 @@ func (l *lease) Complete(ctx context.Context, o middleware.Outcome) error {
 
 // Release deletes the key if this lease's inflight marker is still active.
 func (l *lease) Release(ctx context.Context) error {
-	if l.outcome != nil {
-		return nil
-	}
 	if err := releaseScript.Run(ctx, l.store.client, []string{l.store.prefix + l.key}, l.inflight).Err(); err != nil {
 		return fmt.Errorf("spark/middleware/redis: release: %w", err)
 	}

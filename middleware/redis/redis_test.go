@@ -27,55 +27,54 @@ func newStore(t *testing.T) (*sparkredis.Store, *miniredis.Miniredis) {
 
 func TestTryAcquire(t *testing.T) {
 	store, _ := newStore(t)
-	lease, err := store.TryAcquire(context.Background(), "k")
+	lease, prior, err := store.TryAcquire(context.Background(), "k")
 	if err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
-	if lease == nil || lease.Outcome() != nil {
-		t.Fatalf("expected active lease on fresh acquire, got lease=%v outcome=%+v", lease, lease.Outcome())
+	if lease == nil || prior != nil {
+		t.Fatalf("expected non-nil lease and nil prior on fresh acquire, got lease=%v prior=%+v", lease, prior)
 	}
 }
 
 func TestTryAcquireInflight(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	if _, err := store.TryAcquire(ctx, "k"); err != nil {
+	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
 		t.Fatalf("first acquire: %v", err)
 	}
-	lease, err := store.TryAcquire(ctx, "k")
-	if !errors.Is(err, middleware.ErrCommandInFlight) || lease != nil {
-		t.Fatalf("expected ErrCommandInFlight, got lease=%v err=%v", lease, err)
+	lease, prior, err := store.TryAcquire(ctx, "k")
+	if !errors.Is(err, middleware.ErrCommandInFlight) || lease != nil || prior != nil {
+		t.Fatalf("expected ErrCommandInFlight, got lease=%v prior=%+v err=%v", lease, prior, err)
 	}
 }
 
 func TestCompleteAndCacheHit(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, err := store.TryAcquire(ctx, "k")
+	lease, _, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
-	if err := lease.Complete(ctx, middleware.Outcome{
-		Result: []byte(`{"id":"u1"}`),
-		Hash:   42,
+	if err := lease.Complete(ctx, middleware.Result{
+		Value: []byte(`{"id":"u1"}`),
+		Hash:  42,
 	}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
 
-	lease2, err := store.TryAcquire(ctx, "k")
+	lease2, prior, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("second TryAcquire: %v", err)
 	}
-	prior := lease2.Outcome()
-	if prior == nil {
-		t.Fatal("expected completed lease with non-nil outcome")
+	if lease2 != nil || prior == nil {
+		t.Fatalf("expected cached entry with nil lease, got lease=%v prior=%+v", lease2, prior)
 	}
-	got, ok := prior.Result.([]byte)
+	got, ok := prior.Value.([]byte)
 	if !ok {
-		t.Fatalf("Result type %T, want []byte", prior.Result)
+		t.Fatalf("Value type %T, want []byte", prior.Value)
 	}
 	if string(got) != `{"id":"u1"}` {
-		t.Fatalf("Result: %s", got)
+		t.Fatalf("Value: %s", got)
 	}
 	if prior.Hash != 42 {
 		t.Fatalf("Hash: %d", prior.Hash)
@@ -88,20 +87,19 @@ func TestCompleteAndCacheHit(t *testing.T) {
 func TestCompleteRoundTripsErr(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, err := store.TryAcquire(ctx, "k")
+	lease, _, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
-	if err := lease.Complete(ctx, middleware.Outcome{
+	if err := lease.Complete(ctx, middleware.Result{
 		Err: errors.New("boom"),
 	}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
-	lease2, err := store.TryAcquire(ctx, "k")
+	_, prior, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("second TryAcquire: %v", err)
 	}
-	prior := lease2.Outcome()
 	if prior == nil || prior.Err == nil || prior.Err.Error() != "boom" {
 		t.Fatalf("expected err=boom, got %+v", prior)
 	}
@@ -110,47 +108,47 @@ func TestCompleteRoundTripsErr(t *testing.T) {
 func TestRelease(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, err := store.TryAcquire(ctx, "k")
+	lease, _, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
 	if err := lease.Release(ctx); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	lease2, err := store.TryAcquire(ctx, "k")
+	lease2, prior, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire after release: %v", err)
 	}
-	if lease2 == nil || lease2.Outcome() != nil {
-		t.Fatalf("expected active lease after release, got lease=%v", lease2)
+	if lease2 == nil || prior != nil {
+		t.Fatalf("expected fresh lease after release, got lease=%v prior=%+v", lease2, prior)
 	}
 }
 
 func TestInflightTTLExpires(t *testing.T) {
 	store, mr := newStore(t)
 	ctx := context.Background()
-	if _, err := store.TryAcquire(ctx, "k"); err != nil {
+	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
 	mr.FastForward(2 * time.Second)
-	lease, err := store.TryAcquire(ctx, "k")
+	lease, prior, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire after TTL: %v", err)
 	}
-	if lease == nil || lease.Outcome() != nil {
-		t.Fatalf("expected active lease after inflight TTL, got lease=%v", lease)
+	if lease == nil || prior != nil {
+		t.Fatalf("expected fresh lease after inflight TTL, got lease=%v prior=%+v", lease, prior)
 	}
 }
 
-func TestCompleteRejectsNonByteResult(t *testing.T) {
+func TestCompleteRejectsNonByteValue(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, err := store.TryAcquire(ctx, "k")
+	lease, _, err := store.TryAcquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("TryAcquire: %v", err)
 	}
-	if err := lease.Complete(ctx, middleware.Outcome{Result: "not bytes"}); err == nil {
-		t.Fatal("expected error for non-[]byte result")
+	if err := lease.Complete(ctx, middleware.Result{Value: "not bytes"}); err == nil {
+		t.Fatal("expected error for non-[]byte value")
 	}
 }
 
@@ -158,19 +156,19 @@ func TestStaleLeaseCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
 	store, mr := newStore(t)
 	ctx := context.Background()
 
-	stale, err := store.TryAcquire(ctx, "k")
-	if err != nil || stale == nil || stale.Outcome() != nil {
-		t.Fatalf("first TryAcquire: lease=%v err=%v", stale, err)
+	stale, prior, err := store.TryAcquire(ctx, "k")
+	if err != nil || prior != nil || stale == nil {
+		t.Fatalf("first TryAcquire: lease=%v prior=%v err=%v", stale, prior, err)
 	}
 
 	// Simulate slow handler exceeding InflightTTL.
 	mr.FastForward(2 * time.Second)
 
-	fresh, err := store.TryAcquire(ctx, "k")
-	if err != nil || fresh == nil || fresh.Outcome() != nil {
-		t.Fatalf("second TryAcquire: lease=%v err=%v", fresh, err)
+	fresh, prior, err := store.TryAcquire(ctx, "k")
+	if err != nil || prior != nil || fresh == nil {
+		t.Fatalf("second TryAcquire: lease=%v prior=%v err=%v", fresh, prior, err)
 	}
-	if err := fresh.Complete(ctx, middleware.Outcome{Result: []byte(`"fresh"`), Hash: 7}); err != nil {
+	if err := fresh.Complete(ctx, middleware.Result{Value: []byte(`"fresh"`), Hash: 7}); err != nil {
 		t.Fatalf("fresh Complete: %v", err)
 	}
 
@@ -179,16 +177,15 @@ func TestStaleLeaseCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
 		t.Fatalf("stale Release: %v", err)
 	}
 	// Stale worker succeeding late must NOT overwrite the completed result.
-	if err := stale.Complete(ctx, middleware.Outcome{Result: []byte(`"stale"`), Hash: 99}); err != nil {
+	if err := stale.Complete(ctx, middleware.Result{Value: []byte(`"stale"`), Hash: 99}); err != nil {
 		t.Fatalf("stale Complete: %v", err)
 	}
 
-	gotLease, err := store.TryAcquire(ctx, "k")
-	if err != nil || gotLease == nil || gotLease.Outcome() == nil {
-		t.Fatalf("expected fresh cached outcome, got lease=%v err=%v", gotLease, err)
+	_, got, err := store.TryAcquire(ctx, "k")
+	if err != nil || got == nil {
+		t.Fatalf("expected fresh cached result, got prior=%v err=%v", got, err)
 	}
-	got := gotLease.Outcome()
-	if string(got.Result.([]byte)) != `"fresh"` || got.Hash != 7 {
+	if string(got.Value.([]byte)) != `"fresh"` || got.Hash != 7 {
 		t.Fatalf("entry was corrupted by stale lease: %+v", got)
 	}
 }

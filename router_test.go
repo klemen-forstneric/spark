@@ -16,53 +16,44 @@ import (
 // double, or wire a testify mock with stateful callbacks.
 type fakeStore struct {
 	mu       sync.Mutex
-	entries  map[string]middleware.Outcome
+	entries  map[string]middleware.Result
 	inflight map[string]bool
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		entries:  map[string]middleware.Outcome{},
+		entries:  map[string]middleware.Result{},
 		inflight: map[string]bool{},
 	}
 }
 
-func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, error) {
+func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if o, ok := s.entries[key]; ok {
-		return &fakeLease{outcome: &o}, nil
+	if r, ok := s.entries[key]; ok {
+		return nil, &r, nil
 	}
 	if s.inflight[key] {
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return &fakeLease{store: s, key: key}, nil
+	return &fakeLease{store: s, key: key}, nil, nil
 }
 
 type fakeLease struct {
-	store   *fakeStore
-	key     string
-	outcome *middleware.Outcome
+	store *fakeStore
+	key   string
 }
 
-func (l *fakeLease) Outcome() *middleware.Outcome { return l.outcome }
-
-func (l *fakeLease) Complete(_ context.Context, o middleware.Outcome) error {
-	if l.outcome != nil {
-		return nil
-	}
+func (l *fakeLease) Complete(_ context.Context, r middleware.Result) error {
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
-	l.store.entries[l.key] = o
+	l.store.entries[l.key] = r
 	delete(l.store.inflight, l.key)
 	return nil
 }
 
 func (l *fakeLease) Release(_ context.Context) error {
-	if l.outcome != nil {
-		return nil
-	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
 	delete(l.store.entries, l.key)
@@ -405,8 +396,8 @@ func TestIdempotencyCacheHitWithCodec(t *testing.T) {
 	store.mu.Lock()
 	entry := store.entries["key-codec"]
 	store.mu.Unlock()
-	if _, ok := entry.Result.([]byte); !ok {
-		t.Fatalf("stored Result is %T, want []byte (codec should have wrapped it)", entry.Result)
+	if _, ok := entry.Value.([]byte); !ok {
+		t.Fatalf("stored Value is %T, want []byte (codec should have wrapped it)", entry.Value)
 	}
 
 	rawSecond, err := router.Dispatch(ctx, CreateUser{Email: "ignored"})
