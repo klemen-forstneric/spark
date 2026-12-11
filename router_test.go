@@ -16,44 +16,53 @@ import (
 // double, or wire a testify mock with stateful callbacks.
 type fakeStore struct {
 	mu       sync.Mutex
-	entries  map[string]middleware.IdempotencyResult
+	entries  map[string]middleware.Outcome
 	inflight map[string]bool
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		entries:  map[string]middleware.IdempotencyResult{},
+		entries:  map[string]middleware.Outcome{},
 		inflight: map[string]bool{},
 	}
 }
 
-func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
+func (s *fakeStore) TryAcquire(_ context.Context, key string) (middleware.Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r, ok := s.entries[key]; ok {
-		return nil, &r, nil
+	if o, ok := s.entries[key]; ok {
+		return &fakeLease{outcome: &o}, nil
 	}
 	if s.inflight[key] {
-		return nil, nil, middleware.ErrCommandInFlight
+		return nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return &fakeLease{store: s, key: key}, nil, nil
+	return &fakeLease{store: s, key: key}, nil
 }
 
 type fakeLease struct {
-	store *fakeStore
-	key   string
+	store   *fakeStore
+	key     string
+	outcome *middleware.Outcome
 }
 
-func (l *fakeLease) Save(_ context.Context, r middleware.IdempotencyResult) error {
+func (l *fakeLease) Outcome() *middleware.Outcome { return l.outcome }
+
+func (l *fakeLease) Complete(_ context.Context, o middleware.Outcome) error {
+	if l.outcome != nil {
+		return nil
+	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
-	l.store.entries[l.key] = r
+	l.store.entries[l.key] = o
 	delete(l.store.inflight, l.key)
 	return nil
 }
 
 func (l *fakeLease) Release(_ context.Context) error {
+	if l.outcome != nil {
+		return nil
+	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
 	delete(l.store.entries, l.key)

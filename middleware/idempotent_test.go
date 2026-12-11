@@ -12,44 +12,53 @@ import (
 // memStore is a minimal in-memory IdempotencyStore for tests.
 type memStore struct {
 	mu       sync.Mutex
-	entries  map[string]middleware.IdempotencyResult
+	entries  map[string]middleware.Outcome
 	inflight map[string]bool
 }
 
 func newMemStore() *memStore {
 	return &memStore{
-		entries:  map[string]middleware.IdempotencyResult{},
+		entries:  map[string]middleware.Outcome{},
 		inflight: map[string]bool{},
 	}
 }
 
-func (s *memStore) TryAcquire(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
+func (s *memStore) TryAcquire(_ context.Context, key string) (middleware.Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r, ok := s.entries[key]; ok {
-		return nil, &r, nil
+	if o, ok := s.entries[key]; ok {
+		return &memLease{outcome: &o}, nil
 	}
 	if s.inflight[key] {
-		return nil, nil, middleware.ErrCommandInFlight
+		return nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return &memLease{store: s, key: key}, nil, nil
+	return &memLease{store: s, key: key}, nil
 }
 
 type memLease struct {
-	store *memStore
-	key   string
+	store   *memStore
+	key     string
+	outcome *middleware.Outcome
 }
 
-func (l *memLease) Save(_ context.Context, r middleware.IdempotencyResult) error {
+func (l *memLease) Outcome() *middleware.Outcome { return l.outcome }
+
+func (l *memLease) Complete(_ context.Context, o middleware.Outcome) error {
+	if l.outcome != nil {
+		return nil
+	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
-	l.store.entries[l.key] = r
+	l.store.entries[l.key] = o
 	delete(l.store.inflight, l.key)
 	return nil
 }
 
 func (l *memLease) Release(_ context.Context) error {
+	if l.outcome != nil {
+		return nil
+	}
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
 	delete(l.store.entries, l.key)
@@ -58,17 +67,17 @@ func (l *memLease) Release(_ context.Context) error {
 }
 
 // peek reports whether the given key is present in the store (entries or inflight).
-func (s *memStore) peek(key string) (middleware.IdempotencyResult, bool) {
+func (s *memStore) peek(key string) (middleware.Outcome, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.entries[key]
+	o, ok := s.entries[key]
 	if ok {
-		return r, true
+		return o, true
 	}
 	if s.inflight[key] {
-		return middleware.IdempotencyResult{}, true
+		return middleware.Outcome{}, true
 	}
-	return middleware.IdempotencyResult{}, false
+	return middleware.Outcome{}, false
 }
 
 // testCmd implements spark.Command with Type() == "test.cmd".

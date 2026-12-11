@@ -47,15 +47,15 @@ func TestTryAcquireRetryWithSameNonceIsAcquired(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-A")
 	ctx := context.Background()
 
-	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
-		t.Fatalf("first Claim: %v", err)
+	if _, err := store.TryAcquire(ctx, "k"); err != nil {
+		t.Fatalf("first TryAcquire: %v", err)
 	}
-	lease, prior, err := store.TryAcquire(ctx, "k")
+	lease, err := store.TryAcquire(ctx, "k")
 	if err != nil {
-		t.Fatalf("retry Claim: %v", err)
+		t.Fatalf("retry TryAcquire: %v", err)
 	}
-	if lease == nil || prior != nil {
-		t.Fatalf("expected retry to be treated as acquired, got lease=%v prior=%+v", lease, prior)
+	if lease == nil || lease.Outcome() != nil {
+		t.Fatalf("expected retry to be treated as acquired, got lease=%v", lease)
 	}
 }
 
@@ -66,10 +66,10 @@ func TestTryAcquireDifferentNonceIsConflict(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-B")
 	ctx := context.Background()
 
-	if _, _, err := store.TryAcquire(ctx, "k"); err != nil {
-		t.Fatalf("first Claim: %v", err)
+	if _, err := store.TryAcquire(ctx, "k"); err != nil {
+		t.Fatalf("first TryAcquire: %v", err)
 	}
-	_, _, err := store.TryAcquire(ctx, "k")
+	_, err := store.TryAcquire(ctx, "k")
 	if !errors.Is(err, middleware.ErrCommandInFlight) {
 		t.Fatalf("expected ErrCommandInFlight on distinct nonce, got %v", err)
 	}
