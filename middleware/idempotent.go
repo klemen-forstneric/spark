@@ -113,7 +113,7 @@ type IdempotencyConfig struct {
 //
 // Order matters: Idempotent must sit outside Retry. Otherwise the second
 // retry attempt hits the cache instead of re-executing the work.
-func Idempotent(store IdempotencyStore, codec Codec, hasher Hasher, logger spark.LoggerCtx, cfg IdempotencyConfig) spark.Middleware {
+func Idempotent(cfg IdempotencyConfig, store IdempotencyStore, codec Codec, hasher Hasher, logger spark.LoggerCtx) spark.Middleware {
 	return func(next spark.Next) spark.Next {
 		return func(ctx context.Context, cmd spark.Command) (any, error) {
 			key, fromContext, ok := extractKey(ctx, cmd)

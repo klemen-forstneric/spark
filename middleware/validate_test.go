@@ -82,7 +82,7 @@ func TestValidate_OutsideIdempotentDoesNotClaimKey(t *testing.T) {
 	store := newMemStore()
 	router := spark.NewRouter(spark.WithMiddleware(
 		middleware.Validate(),
-		middleware.Idempotent(store, nil, nil, spark.NopLogger, middleware.IdempotencyConfig{}),
+		middleware.Idempotent(middleware.IdempotencyConfig{}, store, nil, nil, spark.NopLogger),
 	))
 	calls := 0
 	handler := &validatableHandler{Calls: &calls}
