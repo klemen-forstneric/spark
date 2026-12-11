@@ -27,32 +27,37 @@ func newFakeStore() *fakeStore {
 	}
 }
 
-func (s *fakeStore) Claim(_ context.Context, key string) (*middleware.IdempotencyResult, error) {
+func (s *fakeStore) Claim(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.entries[key]; ok {
-		return &r, nil
+		return nil, &r, nil
 	}
 	if s.inflight[key] {
-		return nil, middleware.ErrCommandInFlight
+		return nil, nil, middleware.ErrCommandInFlight
 	}
 	s.inflight[key] = true
-	return nil, nil
+	return &fakeLease{store: s, key: key}, nil, nil
 }
 
-func (s *fakeStore) Save(_ context.Context, key string, r middleware.IdempotencyResult) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.entries[key] = r
-	delete(s.inflight, key)
+type fakeLease struct {
+	store *fakeStore
+	key   string
+}
+
+func (l *fakeLease) Save(_ context.Context, r middleware.IdempotencyResult) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	l.store.entries[l.key] = r
+	delete(l.store.inflight, l.key)
 	return nil
 }
 
-func (s *fakeStore) Release(_ context.Context, key string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.entries, key)
-	delete(s.inflight, key)
+func (l *fakeLease) Release(_ context.Context) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	delete(l.store.entries, l.key)
+	delete(l.store.inflight, l.key)
 	return nil
 }
 

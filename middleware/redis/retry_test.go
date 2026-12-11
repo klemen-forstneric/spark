@@ -47,15 +47,15 @@ func TestClaimRetryWithSameNonceIsAcquired(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-A")
 	ctx := context.Background()
 
-	if _, err := store.Claim(ctx, "k"); err != nil {
+	if _, _, err := store.Claim(ctx, "k"); err != nil {
 		t.Fatalf("first Claim: %v", err)
 	}
-	prior, err := store.Claim(ctx, "k")
+	lease, prior, err := store.Claim(ctx, "k")
 	if err != nil {
 		t.Fatalf("retry Claim: %v", err)
 	}
-	if prior != nil {
-		t.Fatalf("expected retry to be treated as acquired, got prior=%+v", prior)
+	if lease == nil || prior != nil {
+		t.Fatalf("expected retry to be treated as acquired, got lease=%v prior=%+v", lease, prior)
 	}
 }
 
@@ -66,10 +66,10 @@ func TestClaimDifferentNonceIsConflict(t *testing.T) {
 	store := newStoreWithNonce(t, "nonce-A", "nonce-B")
 	ctx := context.Background()
 
-	if _, err := store.Claim(ctx, "k"); err != nil {
+	if _, _, err := store.Claim(ctx, "k"); err != nil {
 		t.Fatalf("first Claim: %v", err)
 	}
-	_, err := store.Claim(ctx, "k")
+	_, _, err := store.Claim(ctx, "k")
 	if !errors.Is(err, middleware.ErrCommandInFlight) {
 		t.Fatalf("expected ErrCommandInFlight on distinct nonce, got %v", err)
 	}

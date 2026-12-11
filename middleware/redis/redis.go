@@ -142,21 +142,14 @@ type entry struct {
 
 // Claim implements middleware.IdempotencyStore. The atomic check-and-set
 // uses `SET ... NX GET PX <ttl>`: if the key is absent we set the inflight
-// marker and the command returns nil; if the key is present NX suppresses
+// marker and return an owned Lease; if the key is present NX suppresses
 // the write and GET returns the existing value. Requires Redis 7.0+.
 //
 // The inflight marker carries a fresh nonce. If go-redis transparently
 // retries this command after the first attempt landed on the server but
 // the response was lost, the retry's GET will return the marker we just
-// wrote; we recognise our own nonce and treat the claim as acquired.
-func (s *Store) Claim(ctx context.Context, key string) (*middleware.IdempotencyResult, error) {
-	_, prior, err := s.ClaimOwned(ctx, key)
-	return prior, err
-}
-
-// ClaimOwned implements middleware.OwnedIdempotencyStore, returning a handle
-// bound to the claim's nonce so Save and Release check ownership via Lua CAS.
-func (s *Store) ClaimOwned(ctx context.Context, key string) (middleware.ClaimHandle, *middleware.IdempotencyResult, error) {
+// wrote; we recognise our own nonce and treat the lease as acquired.
+func (s *Store) Claim(ctx context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
 	nonce := s.newNonce()
 	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
 	if err != nil {
@@ -172,7 +165,7 @@ func (s *Store) ClaimOwned(ctx context.Context, key string) (middleware.ClaimHan
 	prior, err := s.client.SetArgs(ctx, s.prefix+key, inflight, setArgs).Result()
 	if err != nil {
 		if errors.Is(err, goredis.Nil) {
-			return &claimHandle{store: s, key: key, inflight: string(inflight)}, nil, nil
+			return &lease{store: s, key: key, inflight: string(inflight)}, nil, nil
 		}
 
 		return nil, nil, fmt.Errorf("spark/middleware/redis: claim: %w", err)
@@ -185,7 +178,7 @@ func (s *Store) ClaimOwned(ctx context.Context, key string) (middleware.ClaimHan
 
 	if e.Status == statusInflight {
 		if e.Nonce == nonce {
-			return &claimHandle{store: s, key: key, inflight: string(inflight)}, nil, nil
+			return &lease{store: s, key: key, inflight: string(inflight)}, nil, nil
 		}
 		return nil, nil, middleware.ErrCommandInFlight
 	}
@@ -200,32 +193,15 @@ func (s *Store) ClaimOwned(ctx context.Context, key string) (middleware.ClaimHan
 	return nil, out, nil
 }
 
-type claimHandle struct {
+type lease struct {
 	store    *Store
 	key      string
 	inflight string
 }
 
-func (h *claimHandle) Save(ctx context.Context, r middleware.IdempotencyResult) error {
-	data, err := encodeResult(r)
-	if err != nil {
-		return err
-	}
-	if err := casSaveScript.Run(ctx, h.store.client, []string{h.store.prefix + h.key},
-		h.inflight, data, strconv.FormatInt(h.store.completedTTL.Milliseconds(), 10)).Err(); err != nil {
-		return fmt.Errorf("spark/middleware/redis: save: %w", err)
-	}
-	return nil
-}
-
-func (h *claimHandle) Release(ctx context.Context) error {
-	if err := casReleaseScript.Run(ctx, h.store.client, []string{h.store.prefix + h.key}, h.inflight).Err(); err != nil {
-		return fmt.Errorf("spark/middleware/redis: release: %w", err)
-	}
-	return nil
-}
-
-func encodeResult(r middleware.IdempotencyResult) ([]byte, error) {
+// Save records the outcome if this lease's inflight marker is still active.
+// The Result field must be []byte (configure middleware.IdempotencyConfig.Codec).
+func (l *lease) Save(ctx context.Context, r middleware.IdempotencyResult) error {
 	e := entry{Status: statusDone, Hash: r.Hash}
 	if r.Err != nil {
 		e.ErrMsg = r.Err.Error()
@@ -233,36 +209,27 @@ func encodeResult(r middleware.IdempotencyResult) ([]byte, error) {
 	if r.Result != nil {
 		data, ok := r.Result.([]byte)
 		if !ok {
-			return nil, fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Result)
+			return fmt.Errorf("spark/middleware/redis: result must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Result)
 		}
 		e.Result = data
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		return nil, fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
+		return fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
 	}
-	return data, nil
-}
-
-// Save implements middleware.IdempotencyStore. The Result field must be
-// []byte (configure middleware.IdempotencyConfig.Codec to satisfy this).
-func (s *Store) Save(ctx context.Context, key string, r middleware.IdempotencyResult) error {
-	data, err := encodeResult(r)
-	if err != nil {
-		return err
-	}
-	if err := s.client.Set(ctx, s.prefix+key, data, s.completedTTL).Err(); err != nil {
+	if err := casSaveScript.Run(ctx, l.store.client, []string{l.store.prefix + l.key},
+		l.inflight, data, strconv.FormatInt(l.store.completedTTL.Milliseconds(), 10)).Err(); err != nil {
 		return fmt.Errorf("spark/middleware/redis: save: %w", err)
 	}
 	return nil
 }
 
-// Release implements middleware.IdempotencyStore.
-func (s *Store) Release(ctx context.Context, key string) error {
-	if err := s.client.Del(ctx, s.prefix+key).Err(); err != nil {
+// Release deletes the key if this lease's inflight marker is still active.
+func (l *lease) Release(ctx context.Context) error {
+	if err := casReleaseScript.Run(ctx, l.store.client, []string{l.store.prefix + l.key}, l.inflight).Err(); err != nil {
 		return fmt.Errorf("spark/middleware/redis: release: %w", err)
 	}
 	return nil
 }
 
-var _ middleware.OwnedIdempotencyStore = (*Store)(nil)
+var _ middleware.IdempotencyStore = (*Store)(nil)
