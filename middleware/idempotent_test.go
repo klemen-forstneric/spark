@@ -23,7 +23,7 @@ func newMemStore() *memStore {
 	}
 }
 
-func (s *memStore) Claim(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
+func (s *memStore) Acquire(_ context.Context, key string) (middleware.Lease, *middleware.IdempotencyResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r, ok := s.entries[key]; ok {

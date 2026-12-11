@@ -25,9 +25,9 @@ func newStore(t *testing.T) (*sparkredis.Store, *miniredis.Miniredis) {
 	return store, mr
 }
 
-func TestClaimAcquires(t *testing.T) {
+func TestAcquire(t *testing.T) {
 	store, _ := newStore(t)
-	lease, prior, err := store.Claim(context.Background(), "k")
+	lease, prior, err := store.Acquire(context.Background(), "k")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -36,13 +36,13 @@ func TestClaimAcquires(t *testing.T) {
 	}
 }
 
-func TestClaimInflight(t *testing.T) {
+func TestAcquireInflight(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	if _, _, err := store.Claim(ctx, "k"); err != nil {
+	if _, _, err := store.Acquire(ctx, "k"); err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
-	lease, prior, err := store.Claim(ctx, "k")
+	lease, prior, err := store.Acquire(ctx, "k")
 	if !errors.Is(err, middleware.ErrCommandInFlight) || lease != nil {
 		t.Fatalf("expected ErrCommandInFlight, got lease=%v prior=%+v err=%v", lease, prior, err)
 	}
@@ -51,7 +51,7 @@ func TestClaimInflight(t *testing.T) {
 func TestSaveAndCacheHit(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, _, err := store.Claim(ctx, "k")
+	lease, _, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestSaveAndCacheHit(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	lease2, prior, err := store.Claim(ctx, "k")
+	lease2, prior, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("second Claim: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestSaveAndCacheHit(t *testing.T) {
 func TestSaveRoundTripsErr(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, _, err := store.Claim(ctx, "k")
+	lease, _, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestSaveRoundTripsErr(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	_, prior, err := store.Claim(ctx, "k")
+	_, prior, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("second Claim: %v", err)
 	}
@@ -108,14 +108,14 @@ func TestSaveRoundTripsErr(t *testing.T) {
 func TestRelease(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, _, err := store.Claim(ctx, "k")
+	lease, _, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
 	if err := lease.Release(ctx); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	lease2, prior, err := store.Claim(ctx, "k")
+	lease2, prior, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim after release: %v", err)
 	}
@@ -127,11 +127,11 @@ func TestRelease(t *testing.T) {
 func TestInflightTTLExpires(t *testing.T) {
 	store, mr := newStore(t)
 	ctx := context.Background()
-	if _, _, err := store.Claim(ctx, "k"); err != nil {
+	if _, _, err := store.Acquire(ctx, "k"); err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
 	mr.FastForward(2 * time.Second)
-	lease, prior, err := store.Claim(ctx, "k")
+	lease, prior, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim after TTL: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestInflightTTLExpires(t *testing.T) {
 func TestSaveRejectsNonByteResult(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
-	lease, _, err := store.Claim(ctx, "k")
+	lease, _, err := store.Acquire(ctx, "k")
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestStaleLeaseCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
 	store, mr := newStore(t)
 	ctx := context.Background()
 
-	stale, prior, err := store.Claim(ctx, "k")
+	stale, prior, err := store.Acquire(ctx, "k")
 	if err != nil || prior != nil || stale == nil {
 		t.Fatalf("first Claim: lease=%v prior=%v err=%v", stale, prior, err)
 	}
@@ -164,7 +164,7 @@ func TestStaleLeaseCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
 	// Simulate slow handler exceeding InflightTTL.
 	mr.FastForward(2 * time.Second)
 
-	fresh, prior, err := store.Claim(ctx, "k")
+	fresh, prior, err := store.Acquire(ctx, "k")
 	if err != nil || prior != nil || fresh == nil {
 		t.Fatalf("second Claim: lease=%v prior=%v err=%v", fresh, prior, err)
 	}
@@ -181,7 +181,7 @@ func TestStaleLeaseCannotDeleteOrOverwriteNewerEntry(t *testing.T) {
 		t.Fatalf("stale Save: %v", err)
 	}
 
-	_, got, err := store.Claim(ctx, "k")
+	_, got, err := store.Acquire(ctx, "k")
 	if err != nil || got == nil {
 		t.Fatalf("expected fresh cached result, got prior=%v err=%v", got, err)
 	}
