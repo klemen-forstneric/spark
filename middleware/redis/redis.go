@@ -187,14 +187,19 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, *
 	case e.Status == statusInflight:
 		return nil, nil, middleware.ErrCommandInFlight
 	case e.Status == statusDone:
-		out := &middleware.Result{Hash: e.Hash}
-		if e.ErrMsg != "" {
-			out.Err = errors.New(e.ErrMsg)
-		}
+		var value any
 		if len(e.Result) > 0 {
-			out.Value = e.Result
+			value = e.Result
 		}
-		return nil, out, nil
+		var err error
+		if e.ErrMsg != "" {
+			err = errors.New(e.ErrMsg)
+		}
+		return nil, &middleware.Result{
+			Value: value,
+			Err:   err,
+			Hash:  e.Hash,
+		}, nil
 	default:
 		return nil, nil, fmt.Errorf("spark/middleware/redis: unknown entry status %q", e.Status)
 	}
@@ -209,18 +214,24 @@ type lease struct {
 // Complete records the result if this lease's inflight marker is still active.
 // The Value field must be []byte (configure middleware.IdempotencyConfig.Codec).
 func (l *lease) Complete(ctx context.Context, r middleware.Result) error {
-	e := entry{Status: statusDone, Hash: r.Hash}
+	var errMsg string
 	if r.Err != nil {
-		e.ErrMsg = r.Err.Error()
+		errMsg = r.Err.Error()
 	}
+	var result []byte
 	if r.Value != nil {
 		data, ok := r.Value.([]byte)
 		if !ok {
 			return fmt.Errorf("spark/middleware/redis: result value must be []byte (configure middleware.IdempotencyConfig.Codec), got %T", r.Value)
 		}
-		e.Result = data
+		result = data
 	}
-	data, err := json.Marshal(e)
+	data, err := json.Marshal(entry{
+		Status: statusDone,
+		Result: result,
+		ErrMsg: errMsg,
+		Hash:   r.Hash,
+	})
 	if err != nil {
 		return fmt.Errorf("spark/middleware/redis: encode entry: %w", err)
 	}
